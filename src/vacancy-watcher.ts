@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as cheerio from "cheerio";
 import { Telegraf } from "telegraf";
+import { notionChatId, notionEnabled, saveVacancy } from "./notion.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STATE_FILE = path.join(__dirname, "..", "state.json");
@@ -237,6 +238,43 @@ async function findMatch(msg: ScrapedMessage, pattern: RegExp, getDetails: () =>
   return deep ? { keyword: deep[1], inDetails: true } : null;
 }
 
+// Все ключевые слова пользователя, найденные в посте (или в описании DevKG, если совпало только там).
+function allKeywords(pattern: RegExp, msg: ScrapedMessage, match: MatchResult, details: string | null): string[] {
+  const source = match.inDetails ? (details ?? "") : msg.text;
+  const global = new RegExp(pattern.source, pattern.flags.includes("g") ? pattern.flags : pattern.flags + "g");
+  const found = new Set<string>([match.keyword.toLowerCase()]);
+  for (const m of source.matchAll(global)) found.add(m[1].toLowerCase());
+  return [...found];
+}
+
+// msg.text приходит без переносов строк (cheerio .text() игнорирует <br>),
+// поэтому для Notion берём текст из msg.html, где <br> уже превращены в \n.
+function htmlToPlain(html: string): string {
+  return html
+    .replace(/<[^>]+>/g, "")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, "&")
+    .trim();
+}
+
+// Роль: первая непустая строка поста, не считая строк из одних хэштегов, без эмодзи в начале.
+function guessRole(plain: string): string {
+  const line = plain
+    .split("\n")
+    .filter((l) => !/^[^\p{L}\p{N}#]*(#\S+\s*)+$/u.test(l)) // строки из одних хэштегов
+    .map((l) => l.replace(/^[^\p{L}\p{N}]+/u, "").trim())
+    .find(Boolean);
+  return line ?? "";
+}
+
+// Компания: строка вида «Компания: X» / «Company: X», если есть.
+function guessCompany(plain: string): string | undefined {
+  const m = plain.match(/(?:^|\n)[^\p{L}\n]*(?:компания|company)\s*[:—–-]\s*([^\n]+)/iu);
+  return m?.[1].trim() || undefined;
+}
+
 function formatBody(username: string, msg: ScrapedMessage, match: MatchResult): string {
   const postLink = `https://t.me/${username}/${msg.id}`;
   const bodyText = msg.html.length <= 3800 ? msg.html : safeBody(msg.html, msg.text, 3800);
@@ -419,6 +457,9 @@ async function main() {
 
   bot.launch();
   console.log("Бот запущен.");
+  if (notionEnabled) {
+    console.log(`[notion] Запись в Notion включена` + (notionChatId ? ` (только для chat ${notionChatId})` : " (для всех пользователей)"));
+  }
 
   // ---------- Фоновая проверка групп ----------
   async function pollOnce() {
@@ -452,11 +493,17 @@ async function main() {
 
       for (const msg of newMessages) {
         const getDetails = lazyDetails(username, msg);
+        const notionMatched = new Set<string>();
         for (const [chatIdStr, user] of Object.entries(state.users)) {
           const pattern = buildKeywordRegex(user.keywords);
           if (!pattern) continue;
           const match = await findMatch(msg, pattern, getDetails);
           if (!match) continue;
+
+          if (notionEnabled && (!notionChatId || chatIdStr === notionChatId)) {
+            const details = match.inDetails ? await getDetails() : null;
+            for (const k of allKeywords(pattern, msg, match, details)) notionMatched.add(k);
+          }
 
           const body = formatBody(username, msg, match);
 
@@ -467,6 +514,27 @@ async function main() {
             trackSent(Number(chatIdStr), sent.message_id);
           } catch (e) {
             console.error(`Не удалось отправить ${chatIdStr}:`, e);
+          }
+        }
+
+        // Пишем в Notion после пересылки в Telegram и последовательно
+        // (внутри опроса, который уже защищён флагом polling), чтобы не упираться
+        // в лимит Notion ~3 запроса/сек. Ошибка Notion пересылку не ломает.
+        if (notionMatched.size > 0) {
+          const plain = htmlToPlain(msg.html) || msg.text;
+          const url = `https://t.me/${username}/${msg.id}`;
+          try {
+            await saveVacancy({
+              role: guessRole(plain),
+              company: guessCompany(plain),
+              channel: username,
+              url,
+              body: plain,
+              postedAt: msg.date,
+              matched: [...notionMatched],
+            });
+          } catch (e) {
+            console.error(`[notion] Не удалось сохранить ${url}:`, e);
           }
         }
       }
